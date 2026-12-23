@@ -60,12 +60,269 @@
 <div id="msg" role="status"></div>
 <div id="drop"><canvas></canvas><p>Drop it in</p></div>
 
+<!-- Runs a dropped animation: catches Pygame frames, or draws the terminal for text-only ones. -->
+<script type="text/python" id="runner">
+import os, re, runpy, select, shutil, sys, time, types
+import pygame, pygame.font, _host
+
+now, count = 1000.0, 0
+
+
+def send(surface):
+    global count
+    count += 1
+    _host.frame(pygame.image.tobytes(surface, "RGBA"), *surface.get_size())
+    if count >= FRAMES:
+        raise SystemExit
+
+
+# ---------- time runs one frame at a time ----------
+def advance(s):
+    global now
+    now += max(0.0, s)
+
+
+class Clock:
+    def tick(self, *a): return round(DT * 1000)
+    tick_busy_loop = tick
+    def get_time(self): return round(DT * 1000)
+    def get_fps(self): return 1 / DT
+
+
+def flip(*a):
+    advance(DT)
+    send(pygame.display.get_surface())
+
+
+def sysfont(name, size, bold=False, italic=False, *a, **k):
+    return pygame.font.Font("/bold.ttf" if bold else "/mono.ttf", int(size))
+
+
+time.time = time.monotonic = time.perf_counter = lambda: now
+time.sleep = advance
+pygame.time.Clock = Clock
+pygame.time.get_ticks = lambda: int((now - 1000) * 1000)
+pygame.time.wait = pygame.time.delay = lambda ms: advance(ms / 1000)
+pygame.display.flip = pygame.display.update = flip
+pygame.font.SysFont = sysfont
+
+
+# ---------- a small terminal, for animations that print text ----------
+class Terminal:
+    COLS, ROWS, CW, CH = 110, 36, 10, 20
+    FG, BG = (229, 229, 229), (0, 0, 0)
+    BASE = [(0, 0, 0), (205, 49, 49), (13, 188, 121), (229, 229, 16), (36, 114, 200), (188, 63, 188), (17, 168, 205), (229, 229, 229),
+            (102, 102, 102), (241, 76, 76), (35, 209, 139), (245, 245, 67), (59, 142, 234), (214, 112, 214), (41, 184, 219), (255, 255, 255)]
+    TOKEN = re.compile(r"\x1b\[([?>=]?)([\d;:]*)[ -/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[^\[\]()]|[\x00-\x1a\x1c-\x1f]|[^\x00-\x1f]+", re.S)
+    encoding, errors, closed = "utf-8", "strict", False
+
+    def __init__(self):
+        self.x = self.y = 0
+        self.saved = (0, 0)
+        self.rest = ""
+        self.owed = 0.0
+        self.glyphs = {}
+        self.reset()
+        self.cells = [self.blank() for _ in range(self.ROWS)]
+        self.buffer = types.SimpleNamespace(write=lambda b: self.write(bytes(b).decode("utf-8", "replace")), flush=self.flush)
+
+    def isatty(self): return True
+    def fileno(self): return 1
+    def flush(self): pass
+    def writable(self): return True
+    def reconfigure(self, **k): pass
+    def writelines(self, lines): self.write("".join(lines))
+    def reset(self): self.fg, self.bg, self.bold, self.inverse = self.FG, self.BG, False, False
+
+    def blank(self):
+        return [(" ", self.FG, self.BG, False)] * self.COLS
+
+    def newline(self):
+        self.y += 1
+        if self.y >= self.ROWS:
+            self.cells.pop(0)
+            self.cells.append(self.blank())
+            self.y = self.ROWS - 1
+
+    def write(self, text):
+        data, end = self.rest + text, 0
+        for m in self.TOKEN.finditer(data):
+            if m.start() != end:
+                break
+            end = m.end()
+            t = m.group()
+            if m.group(3):
+                self.control(*m.groups())
+            elif t == "\n":
+                self.x = 0
+                self.newline()
+            elif t == "\r":
+                self.x = 0
+            elif t == "\b":
+                self.x = max(0, self.x - 1)
+            elif t == "\t":
+                self.x = min(self.COLS - 1, (self.x // 8 + 1) * 8)
+            elif t == "\x1b7":
+                self.saved = (self.x, self.y)
+            elif t == "\x1b8":
+                self.x, self.y = self.saved
+            elif t == "\x1bc":
+                self.reset()
+                self.control("", "2", "J")
+                self.x = self.y = 0
+            elif t[0] >= " ":
+                fg, bg = (self.bg, self.fg) if self.inverse else (self.fg, self.bg)
+                for c in t:
+                    if self.x >= self.COLS:
+                        self.x = 0
+                        self.newline()
+                    self.cells[self.y][self.x] = (c, fg, bg, self.bold)
+                    self.x += 1
+        self.rest = data[end:] if len(data) - end < 64 else ""
+        return len(text)
+
+    def control(self, private, args, kind):
+        n = [int(v) if v else 0 for v in re.split("[;:]", args)]
+        one = max(1, n[0])
+        if private:
+            if kind == "h" and n[0] in (47, 1047, 1049):
+                self.control("", "2", "J")
+        elif kind in "Hf":
+            self.y = min(self.ROWS, one) - 1
+            self.x = min(self.COLS, max(1, n[1] if len(n) > 1 else 1)) - 1
+        elif kind == "A": self.y = max(0, self.y - one)
+        elif kind == "B": self.y = min(self.ROWS - 1, self.y + one)
+        elif kind == "C": self.x = min(self.COLS - 1, self.x + one)
+        elif kind == "D": self.x = max(0, self.x - one)
+        elif kind == "E": self.x, self.y = 0, min(self.ROWS - 1, self.y + one)
+        elif kind == "F": self.x, self.y = 0, max(0, self.y - one)
+        elif kind == "G": self.x = min(self.COLS, one) - 1
+        elif kind == "d": self.y = min(self.ROWS, one) - 1
+        elif kind == "s": self.saved = (self.x, self.y)
+        elif kind == "u": self.x, self.y = self.saved
+        elif kind in "JK":
+            gap = self.blank()
+            row = self.cells[self.y]
+            if n[0] == 0: row[self.x:] = gap[self.x:]
+            elif n[0] == 1: row[:self.x + 1] = gap[:self.x + 1]
+            else: row[:] = gap
+            row[self.COLS:] = []
+            if kind == "J":
+                for y in range(self.ROWS):
+                    if n[0] >= 2 or (n[0] == 0 and y > self.y) or (n[0] == 1 and y < self.y):
+                        self.cells[y] = self.blank()
+        elif kind == "m":
+            self.style(n)
+
+    def style(self, n):
+        i = 0
+        while i < len(n):
+            c = n[i]
+            if c == 0: self.reset()
+            elif c == 1: self.bold = True
+            elif c == 22: self.bold = False
+            elif c == 7: self.inverse = True
+            elif c == 27: self.inverse = False
+            elif 30 <= c <= 37: self.fg = self.BASE[c - 30]
+            elif 90 <= c <= 97: self.fg = self.BASE[c - 82]
+            elif 40 <= c <= 47: self.bg = self.BASE[c - 40]
+            elif 100 <= c <= 107: self.bg = self.BASE[c - 92]
+            elif c == 39: self.fg = self.FG
+            elif c == 49: self.bg = self.BG
+            elif c in (38, 48) and i + 1 < len(n):
+                color = None
+                if n[i + 1] == 5 and i + 2 < len(n):
+                    color = self.indexed(n[i + 2])
+                    i += 2
+                elif n[i + 1] == 2 and i + 4 < len(n):
+                    color = tuple(min(255, v) for v in n[i + 2:i + 5])
+                    i += 4
+                if color and c == 38: self.fg = color
+                elif color: self.bg = color
+            i += 1
+
+    def indexed(self, v):
+        v = min(255, v)
+        if v < 16: return self.BASE[v]
+        if v >= 232: return (8 + (v - 232) * 10,) * 3
+        v -= 16
+        return tuple(55 + 40 * k if k else 0 for k in (v // 36, v // 6 % 6, v % 6))
+
+    def frame(self):
+        s = pygame.Surface((self.COLS * self.CW, self.ROWS * self.CH), 0, 32)
+        if not self.glyphs:
+            self.fonts = [pygame.font.Font(f, 16) for f in ("/mono.ttf", "/bold.ttf")]
+        for y, row in enumerate(self.cells):
+            for x, cell in enumerate(row):
+                c, fg, bg, bold = cell
+                if bg != self.BG:
+                    s.fill(bg, (x * self.CW, y * self.CH, self.CW, self.CH))
+                if c != " ":
+                    if cell not in self.glyphs:
+                        self.glyphs[cell] = self.fonts[bold].render(c, True, fg)
+                    s.blit(self.glyphs[cell], (x * self.CW, y * self.CH))
+        send(s)
+
+    def sleep(self, seconds):
+        """The picture is whatever is on screen while the animation waits."""
+        seconds = max(0.001, seconds)
+        advance(seconds)
+        self.owed += seconds
+        while self.owed >= DT:
+            self.owed -= DT
+            self.frame()
+
+    def clear(self, *a):
+        self.write("\x1b[2J\x1b[H")
+        return 0
+
+
+class Keyboard:
+    """A keyboard nobody is touching."""
+    encoding, closed = "utf-8", False
+    def isatty(self): return True
+    def fileno(self): return 0
+    def read(self, *a): return ""
+    readline = read
+
+
+for name in ("termios", "tty"):
+    fake = types.ModuleType(name)
+    fake.__getattr__ = lambda key: 0 if key.isupper() else (lambda *a, **k: [0, 0, 0, 0, 0, 0, [0] * 32])
+    fake.error = OSError
+    sys.modules[name] = fake
+
+if TEXT:
+    pygame.font.init()
+    term = Terminal()
+    size = os.terminal_size((term.COLS, term.ROWS))
+    real_read = os.read
+    os.get_terminal_size = shutil.get_terminal_size = lambda *a, **k: size
+    os.read = lambda fd, n: b"" if fd == 0 else real_read(fd, n)
+    os.system = term.clear
+    select.select = lambda r, w, x, timeout=None: (time.sleep(timeout or 0) if timeout else None, ([], [], []))[1]
+    time.sleep = term.sleep
+    sys.stdout, sys.stdin = term, Keyboard()
+
+os.chdir(os.path.dirname(SCRIPT))
+sys.path.insert(0, os.path.dirname(SCRIPT))
+sys.argv = [SCRIPT]
+try:
+    runpy.run_path(SCRIPT, run_name="__main__")
+    if TEXT and not count:
+        term.frame()      # it printed one picture and finished
+except (SystemExit, KeyboardInterrupt):
+    pass
+finally:
+    sys.stdout, sys.stdin = sys.__stdout__, sys.__stdin__
+</script>
+
 <script>
 /* The animations that come with the library: a clip in clips/, a preview in thumbs/. */
 const BUILT_IN = [
   ["beach", "Beach"], ["berserk", "Berserk"], ["bouquet", "Bouquet"], ["christmas", "Christmas"],
   ["crimson_eye", "Crimson Eye"], ["eyes", "Uchiha Eyes"], ["gods_hand", "God's Hand"],
-  ["last_supper", "The Last Supper"], ["matrix_rain", "Matrix Rain"], ["rose", "Pink Rose"],
+  ["last_supper", "The Last Supper"], ["matrix_rain", "Matrix Rain"], ["rose", "Pink Rose"], ["skeleton_lizard", "Skeleton Scorpion"],
   ["teal_eye", "Teal Eye"], ["vinland", "Vinland Saga"],
 ].map(([id, title]) => ({ id, title, thumb: `thumbs/${id}.png`, video: `clips/${id}.mp4` }));
 
@@ -176,13 +433,13 @@ show.addEventListener("close", () => { playing++; stage.replaceChildren(); });
 $("#close").onclick = () => show.close();
 
 /* ---------- recording a dropped animation ----------
-   The Python file runs in the browser (Pyodide), in a background worker, with
+   The Python file (Pygame or terminal) runs in the browser (Pyodide), in a background worker, with
    its clock slowed to match, so every frame is caught and playback is smooth. */
 const WORKER = String.raw`
 const PYODIDE = "https://cdn.jsdelivr.net/pyodide/v0.29.0/full/";
 const FONT = "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSansMono";
 importScripts(PYODIDE + "pyodide.js");
-onmessage = async ({ data: { files, script, frames, fps } }) => {
+onmessage = async ({ data: { files, script, text, runner, frames, fps } }) => {
   try {
     const py = await loadPyodide({ indexURL: PYODIDE });
     const c = new OffscreenCanvas(100, 100), none = () => {};
@@ -209,60 +466,28 @@ onmessage = async ({ data: { files, script, frames, fps } }) => {
       postMessage({ w, h, pixels: copy.buffer }, [copy.buffer]);
     } });
     py.globals.set("SCRIPT", "/anim/" + script);
+    py.globals.set("TEXT", text);
     py.globals.set("FRAMES", frames);
     py.globals.set("DT", 1 / fps);
-    await py.runPythonAsync(PY);
+    await py.runPythonAsync(runner);
     postMessage({ done: true });
   } catch (e) { postMessage({ done: true, error: String(e) }); }
 };
-const PY = [
-"import os, runpy, sys, time",
-"import pygame, pygame.font, _host",
-"now, count = 1000.0, 0",
-"def advance(s):",
-"    global now",
-"    now += max(0.0, s)",
-"class Clock:",
-"    def tick(self, *a): return round(DT * 1000)",
-"    tick_busy_loop = tick",
-"    def get_time(self): return round(DT * 1000)",
-"    def get_fps(self): return 1 / DT",
-"def flip(*a):",
-"    global count",
-"    count += 1",
-"    advance(DT)",
-"    s = pygame.display.get_surface()",
-"    _host.frame(pygame.image.tobytes(s, 'RGBA'), *s.get_size())",
-"    if count >= FRAMES: raise SystemExit",
-"def sysfont(name, size, bold=False, italic=False, *a, **k):",
-"    return pygame.font.Font('/bold.ttf' if bold else '/mono.ttf', int(size))",
-"time.time = time.monotonic = time.perf_counter = lambda: now",
-"time.sleep = advance",
-"pygame.time.Clock = Clock",
-"pygame.time.get_ticks = lambda: int((now - 1000) * 1000)",
-"pygame.time.wait = pygame.time.delay = lambda ms: advance(ms / 1000)",
-"pygame.display.flip = pygame.display.update = flip",
-"pygame.font.SysFont = sysfont",
-"os.chdir(os.path.dirname(SCRIPT))",
-"sys.path.insert(0, os.path.dirname(SCRIPT))",
-"sys.argv = [SCRIPT]",
-"try: runpy.run_path(SCRIPT, run_name='__main__')",
-"except SystemExit: pass",
-].join("\n");
 `;
 
 async function findScript(files, id) {
-  let best = null;
+  let best = null, text = true;      // text: nothing in the folder uses Pygame, so it draws in the terminal
   for (const f of files.filter(f => f.path.endsWith(".py"))) {
     const src = await f.file.text(), low = f.path.toLowerCase();
+    if (/pygame/i.test(src)) text = false;
     const score = 4 * low.includes("animation") + 2 * id.split("_").some(w => low.includes(w)) + 2 * src.includes("__main__")
       + 3 * src.includes("pygame") - 5 * /_v\d+|test|backup|old/.test(low) - 2 * (f.path.split("/").length - 1) + src.length / 1e7;
     if (!best || score > best.score) best = { path: f.path, src, score };
   }
-  return best;
+  return best && { ...best, text };
 }
 
-async function record(job, script) {
+async function record(job, script, text) {
   const files = await Promise.all(job.files.map(async f => ({ path: f.path, data: await f.file.arrayBuffer() })));
   const worker = new Worker(URL.createObjectURL(new Blob([WORKER], { type: "text/javascript" })));
   const raw = el("canvas"), c = job.canvas = el("canvas"), g = c.getContext("2d");
@@ -291,7 +516,7 @@ async function record(job, script) {
         job.label.textContent = "recording " + Math.round(frames.length / FRAMES * 100) + "%";
       }).catch(e => { error = String(e); });
     };
-    worker.postMessage({ files, script, frames: FRAMES, fps: FPS });
+    worker.postMessage({ files, script, text, runner: $("#runner").textContent, frames: FRAMES, fps: FPS });
   });
   clearTimeout(timer);
   worker.terminate();
@@ -309,12 +534,11 @@ function explain(title, error, src) {
 async function runJob(job) {
   const script = await findScript(job.files, job.id);
   let result = null, problem = "";
-  if (script?.src.includes("pygame")) {
+  if (script) {
     job.label.textContent = "starting...";
-    result = await record(job, script.path);
+    result = await record(job, script.path, script.text);
     if (!result.frames.length) { problem = explain(job.title, result.error, script.src); result = null; }
-  } else if (script) problem = explain(job.title, "it isn't a Pygame animation", script.src);
-  else problem = job.title + " has no Python animation in it.";
+  } else problem = job.title + " has no Python animation in it.";
 
   if (result) return save({ id: job.id, title: job.title, thumb: result.thumb }, result.frames);
   // It can't run here: fall back to a video, GIF or picture from the folder.
