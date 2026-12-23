@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASCII Animation Library</title>
+<style>
+  :root { --ink: #f2f2ee; --dim: #8d8d88; --line: #2c2c2a; }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    min-height: 100vh; background: #000; color: var(--ink);
+    font: 14px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    padding: 40px clamp(20px, 4vw, 64px) 80px;
+  }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 32px; margin-bottom: 36px; }
+  h1 { font-size: clamp(22px, 3vw, 34px); font-weight: 700; letter-spacing: -.03em; line-height: 1.2; }
+  header p { color: var(--dim); }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 32px 20px; }
+  .card, .add { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-align: left; cursor: pointer; display: block; width: 100%; }
+  .art { display: grid; place-items: center; aspect-ratio: 16 / 10; overflow: hidden; background: #0c0c0b; outline: 1px solid var(--line); outline-offset: -1px; color: var(--dim); }
+  .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .name { display: flex; justify-content: space-between; gap: 12px; padding: 7px 8px; margin-top: 6px; }
+  .name b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .name span { color: var(--dim); white-space: nowrap; }
+  /* selected the way a terminal selects text: inverted */
+  .card:hover .name, .card:focus-visible .name, .card.on .name { background: var(--ink); color: #000; }
+  .card:hover .name span, .card:focus-visible .name span, .card.on .name span { color: #000; }
+  :focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; }
+  .add { align-self: start; }
+  .add .art { outline: 1px dashed #5c5c58; }
+  .add:hover .art { outline-color: var(--ink); color: var(--ink); }
+  .art canvas { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #show { border: 0; padding: 0; width: 100vw; height: 100dvh; max-width: none; max-height: none; background: #000; color: var(--ink); }
+  #show[open] { display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+  #stage { min-height: 0; display: grid; place-items: center; }
+  #stage > * { width: 100%; height: 100%; min-height: 0; object-fit: contain; display: block; }
+  #show footer { display: flex; align-items: center; gap: 20px; padding: 12px clamp(20px, 4vw, 64px); }
+  #show footer b { margin-right: auto; }
+  #show button { font: inherit; color: var(--ink); background: none; border: 0; padding: 6px 8px; cursor: pointer; }
+  #show button:hover { background: var(--ink); color: #000; }
+  #msg { position: fixed; left: 0; right: 0; bottom: 0; padding: 12px clamp(20px, 4vw, 64px); background: var(--ink); color: #000; overflow-wrap: anywhere; }
+  #msg:empty { display: none; }
+  #drop { position: fixed; inset: 0; background: #000; display: none; pointer-events: none; }
+  #drop.on { display: block; }
+  #drop canvas { width: 100%; height: 100%; display: block; }
+  #drop p { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: #000; padding: 14px 22px; font-size: clamp(20px, 3vw, 32px); font-weight: 700; white-space: nowrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ASCII Animation Library</h1>
+  <p id="count"></p>
+</header>
+<main id="grid"></main>
+<input id="pick" type="file" webkitdirectory hidden>
+<dialog id="show" aria-labelledby="title">
+  <div id="stage"></div>
+  <footer><b id="title"></b><button id="remove">Remove from library</button><button id="close">Close (Esc)</button></footer>
+</dialog>
+<div id="msg" role="status"></div>
+<div id="drop"><canvas></canvas><p>Drop it in</p></div>
+
+<script>
+/* The animations that come with the library: a clip in clips/, a preview in thumbs/. */
+const BUILT_IN = [
+  ["beach", "Beach"], ["berserk", "Berserk"], ["bouquet", "Bouquet"], ["christmas", "Christmas"],
+  ["crimson_eye", "Crimson Eye"], ["eyes", "Uchiha Eyes"], ["gods_hand", "God's Hand"],
+  ["last_supper", "The Last Supper"], ["matrix_rain", "Matrix Rain"], ["rose", "Pink Rose"],
+  ["teal_eye", "Teal Eye"], ["vinland", "Vinland Saga"],
+].map(([id, title]) => ({ id, title, thumb: `thumbs/${id}.png`, video: `clips/${id}.mp4` }));
+
+const FPS = 24, SECONDS = 16, FRAMES = FPS * SECONDS, MAX_W = 1100;
+const SKIP = /^(\..*|node_modules|venv|__pycache__|_preview|frames.*)$/;
+const $ = s => document.querySelector(s);
+const grid = $("#grid"), msg = $("#msg"), drop = $("#drop"), pick = $("#pick"), show = $("#show"), stage = $("#stage");
+let added = [];            // dropped animations: {id, title, thumb, video?}
+const jobs = [];           // folders waiting to be recorded; jobs[0] is running
+const wait = ms => new Promise(ok => setTimeout(ok, ms));
+
+/* 'Beach-Animation' and 'beach' are the same animation. */
+const slug = n => { const s = n.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, ""); return s.replace(/_?animation$/, "") || s; };
+const pretty = id => id.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+
+/* ---------- storage: dropped animations are kept in this browser ---------- */
+const dbReady = new Promise((ok, no) => {
+  const r = indexedDB.open("ascii-animation-library", 1);
+  r.onupgradeneeded = () => { r.result.createObjectStore("cards", { keyPath: "id" }); r.result.createObjectStore("frames"); };
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => no(r.error);
+});
+async function db(mode, work) {
+  const t = (await dbReady).transaction(["cards", "frames"], mode);
+  const req = work(t.objectStore("cards"), t.objectStore("frames"));
+  return new Promise((ok, no) => { t.oncomplete = () => ok(req?.result); t.onerror = t.onabort = () => no(t.error); });
+}
+const save = (card, frames) => db("readwrite", (c, f) => { c.put(card); f.put(frames, card.id); });
+const remove = id => db("readwrite", (c, f) => { c.delete(id); f.delete(id); });
+
+/* ---------- the library ---------- */
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+const urls = new Map();
+function url(blob) {
+  if (typeof blob === "string") return blob;
+  if (!urls.has(blob)) urls.set(blob, URL.createObjectURL(blob));
+  return urls.get(blob);
+}
+function draw() {
+  const mine = new Set([...added, ...jobs].map(a => a.id));
+  const items = [...BUILT_IN.filter(a => !mine.has(a.id)), ...added.filter(a => !jobs.some(j => j.id === a.id)), ...jobs]
+    .sort((a, b) => a.title.localeCompare(b.title));
+  $("#count").textContent = items.length + (items.length === 1 ? " animation" : " animations");
+  grid.replaceChildren(...items.map(a => {
+    const card = el("button", "card"), art = el("div", "art"), name = el("div", "name");
+    if (a.canvas) art.append(a.canvas);
+    else if (a.thumb) { const img = el("img"); img.src = url(a.thumb); img.alt = ""; art.append(img); }
+    else art.textContent = "waiting...";
+    const label = a.label || el("span", "", "play");
+    name.append(el("b", "", a.title), label);
+    card.append(art, name);
+    if (!a.files) card.onclick = () => play(a);
+    return card;
+  }));
+  const add = el("button", "add");
+  add.append(el("div", "art", "Drag a folder here, or click to choose"));
+  add.onclick = () => pick.click();
+  grid.append(add);
+}
+
+/* ---------- playing ---------- */
+let playing = 0;
+async function play(a) {
+  const run = ++playing;
+  $("#title").textContent = a.title;
+  $("#remove").hidden = !added.includes(a);
+  $("#remove").onclick = async () => {
+    if ($("#remove").textContent !== "Click again to remove") return void ($("#remove").textContent = "Click again to remove");
+    await remove(a.id);
+    added = added.filter(x => x !== a);
+    show.close();
+    draw();
+  };
+  $("#remove").textContent = "Remove from library";
+  stage.replaceChildren();
+  show.showModal();
+  $("#close").focus();
+  const frames = a.video ? null : await db("readonly", (c, f) => f.get(a.id));
+  if (run !== playing) return;
+  if (a.video || frames instanceof Blob) {
+    const src = a.video || url(frames);
+    const media = el(a.video || frames.type.startsWith("video") ? "video" : "img");
+    if (media.tagName === "VIDEO") Object.assign(media, { muted: true, loop: true, autoplay: true, playsInline: true });
+    media.src = src;
+    return stage.append(media);
+  }
+  const c = el("canvas"), g = c.getContext("2d");
+  stage.append(c);
+  const start = performance.now();
+  for (let last = -1; run === playing;) {
+    const i = Math.floor((performance.now() - start) / 1000 * FPS) % frames.length;
+    if (i !== last) {
+      const bmp = await createImageBitmap(frames[i]);
+      if (c.width !== bmp.width || c.height !== bmp.height) { c.width = bmp.width; c.height = bmp.height; }
+      g.drawImage(bmp, 0, 0);
+      bmp.close();
+      last = i;
+    }
+    await new Promise(requestAnimationFrame);
+  }
+}
+show.addEventListener("close", () => { playing++; stage.replaceChildren(); });
+$("#close").onclick = () => show.close();
+
+/* ---------- recording a dropped animation ----------
+   The Python file runs in the browser (Pyodide), in a background worker, with
+   its clock slowed to match, so every frame is caught and playback is smooth. */
+const WORKER = String.raw`
+const PYODIDE = "https://cdn.jsdelivr.net/pyodide/v0.29.0/full/";
+const FONT = "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSansMono";
+importScripts(PYODIDE + "pyodide.js");
+onmessage = async ({ data: { files, script, frames, fps } }) => {
+  try {
+    const py = await loadPyodide({ indexURL: PYODIDE });
+    const c = new OffscreenCanvas(100, 100), none = () => {};
+    Object.assign(c, { style: {}, id: "canvas", addEventListener: none, removeEventListener: none,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: c.width, height: c.height }) });
+    self.window = self;
+    self.screen = { width: 1440, height: 900 };
+    self.document = { querySelector: () => c, getElementById: () => c, addEventListener: none, removeEventListener: none, body: c, title: "" };
+    py._api._skip_unwind_fatal_error = true;
+    py.canvas.setCanvas2D(c);
+    for (const f of files) {
+      const path = "/anim/" + f.path;
+      py.FS.mkdirTree(path.slice(0, path.lastIndexOf("/")));
+      py.FS.writeFile(path, new Uint8Array(f.data));
+    }
+    const src = py.FS.readFile("/anim/" + script, { encoding: "utf8" });
+    await py.loadPackage(["numpy", "pygame-ce"], { messageCallback: none });
+    await py.loadPackagesFromImports(src, { messageCallback: none });
+    for (const [name, file] of [["mono", ".ttf"], ["bold", "-Bold.ttf"]])
+      py.FS.writeFile("/" + name + ".ttf", new Uint8Array(await (await fetch(FONT + file)).arrayBuffer()));
+    py.registerJsModule("_host", { frame(bytes, w, h) {
+      const b = bytes.getBuffer("u8"), copy = b.data.slice();
+      b.release();
+      postMessage({ w, h, pixels: copy.buffer }, [copy.buffer]);
+    } });
+    py.globals.set("SCRIPT", "/anim/" + script);
+    py.globals.set("FRAMES", frames);
+    py.globals.set("DT", 1 / fps);
+    await py.runPythonAsync(PY);
+    postMessage({ done: true });
+  } catch (e) { postMessage({ done: true, error: String(e) }); }
+};
+const PY = [
+"import os, runpy, sys, time",
+"import pygame, pygame.font, _host",
+"now, count = 1000.0, 0",
+"def advance(s):",
+"    global now",
+"    now += max(0.0, s)",
+"class Clock:",
+"    def tick(self, *a): return round(DT * 1000)",
+"    tick_busy_loop = tick",
+"    def get_time(self): return round(DT * 1000)",
+"    def get_fps(self): return 1 / DT",
+"def flip(*a):",
+"    global count",
+"    count += 1",
+"    advance(DT)",
+"    s = pygame.display.get_surface()",
+"    _host.frame(pygame.image.tobytes(s, 'RGBA'), *s.get_size())",
+"    if count >= FRAMES: raise SystemExit",
+"def sysfont(name, size, bold=False, italic=False, *a, **k):",
+"    return pygame.font.Font('/bold.ttf' if bold else '/mono.ttf', int(size))",
+"time.time = time.monotonic = time.perf_counter = lambda: now",
+"time.sleep = advance",
+"pygame.time.Clock = Clock",
+"pygame.time.get_ticks = lambda: int((now - 1000) * 1000)",
+"pygame.time.wait = pygame.time.delay = lambda ms: advance(ms / 1000)",
+"pygame.display.flip = pygame.display.update = flip",
+"pygame.font.SysFont = sysfont",
+"os.chdir(os.path.dirname(SCRIPT))",
+"sys.path.insert(0, os.path.dirname(SCRIPT))",
+"sys.argv = [SCRIPT]",
+"try: runpy.run_path(SCRIPT, run_name='__main__')",
+"except SystemExit: pass",
+].join("\n");
+`;
+
+async function findScript(files, id) {
+  let best = null;
+  for (const f of files.filter(f => f.path.endsWith(".py"))) {
+    const src = await f.file.text(), low = f.path.toLowerCase();
+    const score = 4 * low.includes("animation") + 2 * id.split("_").some(w => low.includes(w)) + 2 * src.includes("__main__")
+      + 3 * src.includes("pygame") - 5 * /_v\d+|test|backup|old/.test(low) - 2 * (f.path.split("/").length - 1) + src.length / 1e7;
+    if (!best || score > best.score) best = { path: f.path, src, score };
+  }
+  return best;
+}
+
+async function record(job, script) {
+  const files = await Promise.all(job.files.map(async f => ({ path: f.path, data: await f.file.arrayBuffer() })));
+  const worker = new Worker(URL.createObjectURL(new Blob([WORKER], { type: "text/javascript" })));
+  const raw = el("canvas"), c = job.canvas = el("canvas"), g = c.getContext("2d");
+  const frames = [];
+  let best = null, bestDetail = -1, timer, error = "", chain = Promise.resolve();
+  await new Promise(finish => {
+    const patience = () => { clearTimeout(timer); timer = setTimeout(() => { error = "timeout"; finish(); }, 90000); };
+    patience();
+    worker.onerror = e => { error = e.message || "offline"; finish(); };
+    worker.onmessage = ({ data }) => {
+      patience();
+      if (data.done) { error = data.error || ""; return void chain.then(finish); }
+      chain = chain.then(async () => {
+        const { w, h, pixels } = data, k = Math.min(1, MAX_W / w);
+        if (raw.width !== w || raw.height !== h) {
+          raw.width = w; raw.height = h;
+          c.width = Math.round(w * k); c.height = Math.round(h * k);
+          g.imageSmoothingQuality = "high";
+          draw();
+        }
+        raw.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(pixels), w, h), 0, 0);
+        g.drawImage(raw, 0, 0, c.width, c.height);
+        const blob = await new Promise(ok => c.toBlob(ok, "image/jpeg", 0.82));
+        frames.push(blob);
+        if (frames.length % 6 === 0 && blob.size > bestDetail) { best = blob; bestDetail = blob.size; }   // busiest frame = preview
+        job.label.textContent = "recording " + Math.round(frames.length / FRAMES * 100) + "%";
+      }).catch(e => { error = String(e); });
+    };
+    worker.postMessage({ files, script, frames: FRAMES, fps: FPS });
+  });
+  clearTimeout(timer);
+  worker.terminate();
+  return { frames, thumb: best || frames[0], error };
+}
+
+function explain(title, error, src) {
+  if (/timeout/.test(error)) return title + " never drew a frame, so it couldn't be recorded.";
+  const need = /tkinter|mediapipe|VideoCapture|imageio_ffmpeg|curses/.exec(src + error);
+  if (need) return `${title} uses ${need[0]}, which only works outside a browser.`;
+  if (/importScripts|NetworkError|fetch|offline/i.test(error)) return `Adding ${title} needs an internet connection.`;
+  return `${title} couldn't run: ${error.trim().split("\n").pop()}`;
+}
+
+async function runJob(job) {
+  const script = await findScript(job.files, job.id);
+  let result = null, problem = "";
+  if (script?.src.includes("pygame")) {
+    job.label.textContent = "starting...";
+    result = await record(job, script.path);
+    if (!result.frames.length) { problem = explain(job.title, result.error, script.src); result = null; }
+  } else if (script) problem = explain(job.title, "it isn't a Pygame animation", script.src);
+  else problem = job.title + " has no Python animation in it.";
+
+  if (result) return save({ id: job.id, title: job.title, thumb: result.thumb }, result.frames);
+  // It can't run here: fall back to a video, GIF or picture from the folder.
+  const media = [/\.(mp4|webm|mov)$/i, /\.gif$/i, /\.(png|jpe?g|webp)$/i].map(r => job.files.find(f => r.test(f.path))).find(Boolean);
+  if (!media || BUILT_IN.some(a => a.id === job.id) || added.some(a => a.id === job.id)) throw problem;
+  let thumb = media.file;
+  if (media.file.type.startsWith("video")) {
+    const v = Object.assign(el("video"), { muted: true, preload: "auto", src: url(media.file) });
+    await Promise.race([new Promise(ok => { v.onloadeddata = () => { v.currentTime = Math.min(1, v.duration / 2); }; v.onseeked = ok; }), wait(8000)]);
+    const c = el("canvas");
+    c.width = v.videoWidth || 16; c.height = v.videoHeight || 10;
+    c.getContext("2d").drawImage(v, 0, 0);
+    thumb = await new Promise(ok => c.toBlob(ok, "image/jpeg", 0.85));
+  }
+  await save({ id: job.id, title: job.title, thumb }, media.file);
+  throw problem + " Showing " + media.path + " from its folder instead.";
+}
+
+let running = false;
+async function addAll(folders) {
+  msg.textContent = "";
+  for (const [name, getFiles] of folders) {
+    const id = slug(name), known = [...added, ...BUILT_IN].find(a => a.id === id);
+    if (jobs.some(j => j.id === id)) continue;
+    try {
+      const files = await getFiles();
+      jobs.push({ id, title: known?.title || pretty(id), files, thumb: known?.thumb, label: el("span", "", "waiting") });
+    } catch { msg.textContent = "Couldn't read " + name + "."; }
+  }
+  draw();
+  if (running) return;
+  running = true;
+  while (jobs.length) {
+    try { await runJob(jobs[0]); }
+    catch (e) { msg.textContent = typeof e === "string" ? e : e?.name === "QuotaExceededError" ? "This browser is out of storage space." : "Couldn't add " + jobs[0].title + "."; }
+    jobs.shift();
+    await load();
+  }
+  running = false;
+}
+addEventListener("beforeunload", e => { if (jobs.length) e.preventDefault(); });
+
+/* ---------- adding folders ---------- */
+async function walk(dir, base = "") {
+  const reader = dir.createReader(), out = [];
+  for (;;) {
+    const batch = await new Promise((ok, no) => reader.readEntries(ok, no));
+    if (!batch.length) return out;
+    for (const e of batch) {
+      if (SKIP.test(e.name)) continue;
+      if (e.isDirectory) out.push(...await walk(e, base + e.name + "/"));
+      else out.push({ path: base + e.name, file: await new Promise((ok, no) => e.file(ok, no)) });
+    }
+  }
+}
+
+pick.onchange = () => {
+  const files = [...pick.files].map(file => ({ file, parts: file.webkitRelativePath.split("/") }));
+  pick.value = "";
+  if (!files.length) return;
+  const keep = files.filter(f => !f.parts.slice(1).some(p => SKIP.test(p)))
+    .map(f => ({ file: f.file, path: f.parts.slice(1).join("/") }));
+  addAll([[files[0].parts[0], async () => keep]]);
+};
+
+/* ---------- the drop screen: letters ripple out from the folder you're holding ---------- */
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+const RAMP = " .,:;+*xoX#%@", still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let mx = 0, my = 0, raf = 0, hideTimer = 0;
+
+function ripple(ms) {
+  const dpr = devicePixelRatio || 1, w = innerWidth, h = innerHeight, cw = 11, ch = 18;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.font = "14px Menlo, Consolas, monospace";
+  const t = still ? 0 : ms / 1000;
+  for (let y = 0; y < h; y += ch) for (let x = 0; x < w; x += cw) {
+    const d = Math.hypot(x - mx, y - my);
+    const v = (0.5 + 0.5 * Math.sin(d / 38 - t * 5)) * Math.exp(-d / 420);
+    const i = Math.floor(v * RAMP.length);
+    if (i < 1) continue;
+    const g = Math.round(60 + 195 * v);
+    ctx.fillStyle = `rgb(${g},${g},${g})`;
+    ctx.fillText(RAMP[i], x, y + 14);
+  }
+  raf = requestAnimationFrame(ripple);
+}
+function hideDrop() {
+  clearTimeout(hideTimer);
+  drop.classList.remove("on");
+  cancelAnimationFrame(raf);
+  raf = 0;
+}
+addEventListener("dragover", e => {
+  e.preventDefault();
+  if (!e.dataTransfer?.types.includes("Files")) return;
+  e.dataTransfer.dropEffect = "copy";
+  mx = e.clientX; my = e.clientY;
+  drop.classList.add("on");
+  if (!raf) raf = requestAnimationFrame(ripple);
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(hideDrop, 400);   // dragover stops firing once the folder leaves
+});
+addEventListener("drop", e => {
+  e.preventDefault();
+  hideDrop();
+  const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry?.()).filter(Boolean);
+  const dirs = entries.filter(x => x.isDirectory);
+  if (dirs.length) addAll(dirs.map(d => [d.name, () => walk(d)]));
+  else if (entries.length) msg.textContent = "Drop the whole folder, not a single file.";
+});
+
+async function load() {
+  try { added = await db("readonly", c => c.getAll()); }
+  catch { msg.textContent = "This browser won't let the page save animations. Try Chrome."; }
+  draw();
+}
+draw();
+load();
+</script>
+</body>
+</html>
